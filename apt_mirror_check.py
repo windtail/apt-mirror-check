@@ -2,6 +2,8 @@
 
 import click
 import os
+import glob
+from urllib.parse import urlparse
 import hashlib
 import re
 import sys
@@ -13,6 +15,7 @@ class FileAttr(object):
         self.path = path
         self.md5sum = ""
         self.sh256sum = ""
+        self.sh512sum = ""
         self.size = 0
 
 
@@ -21,6 +24,8 @@ def parse_release_block_title_line(line):
         return True, "md5sum"
     elif line.startswith("SHA256:"):
         return True, "sh256sum"
+    elif line.startswith("SHA512:"):
+        return True, "sh512sum"
     else:
         return False, ""
 
@@ -57,6 +62,7 @@ def dist_attrs(dist_dir):
 
 
 def pkg_attrs(pkg_desc_path):
+    """ Opens Package file and loads it content as a attr """
     with open(pkg_desc_path, "rt") as f:
         attrs = {}
         last_key = None
@@ -81,16 +87,14 @@ def pkg_attrs(pkg_desc_path):
 def pool_attrs(dist_dir, pool_dir):
     """ Parse attributes in Packages file"""
     attrs = {}
-    pool_parent_dir = os.path.dirname(pool_dir)
-
     for root, _, files in os.walk(dist_dir):
         for filename in files:
             if filename != "Packages":
                 continue
             for pkgattr in pkg_attrs(os.path.join(root, filename)):
                 name = pkgattr["Filename"]
-                if name.startswith("pool/"):
-                    path = os.path.join(pool_parent_dir, name)
+                if name.endswith(".deb"):
+                    path = os.path.join(pool_dir, name)
 
                     attr = FileAttr(path)
                     attr.size = int(pkgattr.get("Size", "0"))
@@ -102,70 +106,153 @@ def pool_attrs(dist_dir, pool_dir):
 
 
 def is_checksum_correct(filepath, attr):
+    is_good = True
     s = os.stat(filepath)
     if attr.size != s.st_size:
         print(filepath, "expected size: {}, but {}".format(attr.size, s.st_size))
-        return False
 
+    checksums = []
+    if len(attr.sh256sum) != 0:
+        checksums.append( {
+            "m": hashlib.sha256(),
+            "expected_checksum": attr.sh256sum,
+            "type": "SHA256",
+        } )
+    if len(attr.sh512sum) != 0:
+        checksums.append( {
+            "m": hashlib.sha512(),
+            "expected_checksum": attr.sh512sum,
+            "type": "SHA512",
+        } )
     if len(attr.md5sum) != 0:
-        m = hashlib.md5()
-        expected_checksum = attr.md5sum
-    elif len(attr.sh256sum) != 0:
-        m = hashlib.sha256()
-        expected_checksum = attr.sh256sum
-    else:
-        return True
+        checksums.append( {
+            "m": hashlib.md5(),
+            "expected_checksum": attr.md5sum,
+            "type": "MD5",
+        } )
 
+    data = bytearray()
     with open(filepath, "rb") as f:
         while True:
-            data = f.read(1024 * 1024)
-            if not data:
+            d = f.read(1024 * 1024)
+            if not d:
                 break
+            data += d
 
-            m.update(data)
-        checksum = m.hexdigest()
+    for checksum in checksums:
+        checksum['m'].update(data)
+        real_checksum = checksum['m'].hexdigest()
+        hash_type, expected_checksum = checksum['type'], checksum['expected_checksum']
 
-    if checksum != expected_checksum:
-        print(filepath, "expected checksum: {}, but {}".format(expected_checksum, checksum))
-        return False
+        if real_checksum != expected_checksum:
+            print(filepath, f"expected {hash_type} checksum: {expected_checksum}, but {real_checksum}")
+            is_good = False
 
-    return True
+    return is_good
 
 
 def bad_files_in_dir(dirpath, attrs):
     for root, _, files in os.walk(dirpath):
         for filename in files:
+            if filename == "Release":
+               continue
             filepath = os.path.join(root, filename)
             if filepath in attrs:
                 if not is_checksum_correct(filepath, attrs[filepath]):
                     yield filepath
 
 
-def bad_files_in_mirror(mirror_dir):
-    dist_root = os.path.join(mirror_dir, "dists")
-    walker = os.walk(dist_root)
+def compare_in_release(release_path):
+    inrelease_path = release_path.replace("Release", "InRelease")
     try:
-        _, subdirs, _ = next(walker)
-    except StopIteration:
-        subdirs = list()
+        with open(release_path) as f:
+            release_lines = [line for line in f.read().splitlines() if line.strip()]
+        with open(inrelease_path) as f:
+            inrelease_lines = [line for line in f.read().splitlines() if line.strip()]
+    except FileNotFoundError:
+        return
+    start_idx, stop_idx = 0, 0
+    for i, line in enumerate(inrelease_lines):
+        if line.strip() == "-----BEGIN PGP SIGNED MESSAGE-----":
+            start_idx = i + 2
+        if line.strip() == "-----BEGIN PGP SIGNATURE-----":
+            stop_idx = i
+    if release_lines != inrelease_lines[start_idx:stop_idx]:
+        print(inrelease_path, "differs from the Release file")
+        yield inrelease_path
 
-    dist_dirs = [os.path.join(dist_root, subdir) for subdir in subdirs]
-    pool_dir = os.path.join(mirror_dir, "pool")
+
+def trim_path(path, trim):
+    path_splitted = path.split(os.sep)
+    trimmers = [trim] if isinstance(trim, str) else trim
+    for trimmer in trimmers:
+        try:
+            idx = path_splitted.index(trimmer)
+            return os.sep.join(path_splitted[:idx])
+        except ValueError:
+            continue
+    return path
+
+
+def get_new_downloaded_pkg(base_dir):
+    try:
+        with open(os.path.join(base_dir, "var/NEW"), "r") as f:
+            for line in f:
+                if line.rstrip('\n'):
+                    url = urlparse(line)
+                    filepath = os.path.join(base_dir, "mirror", url.hostname, url.path.lstrip('/'))
+                    #print(filepath)
+                    if os.path.isfile(filepath):
+                        yield filepath
+
+    except FileNotFoundError:
+        return
+
+
+def bad_files_in_mirror(base_dir, mirror_dir, is_flat_repo, all_package_check=False):
+    if is_flat_repo:
+        pool_dir = os.path.normpath(mirror_dir)
+        dist_dirs = [ pool_dir ]
+    else:
+        dist_root = os.path.join(mirror_dir, "dists")
+        walker = os.walk(dist_root)
+        _, subdirs, _ = next(walker)
+
+        dist_dirs = [os.path.join(dist_root, subdir) for subdir in subdirs]
+        pool_dir = trim_path(mirror_dir, "dists")
 
     for dist_dir in dist_dirs:
+        release_path = next(glob.iglob(dist_dir+'/**/Release', recursive=True))
         click.echo("checking %s ..." % dist_dir)
+        # check if InRelease and Release file differs
+        yield from compare_in_release(release_path)
+        # check size and hashes of metadata files
         yield from bad_files_in_dir(dist_dir, dist_attrs(dist_dir))
-        yield from bad_files_in_dir(pool_dir, pool_attrs(dist_dir, pool_dir))
+        # check size and hashes of .deb package files
+        if all_package_check:
+            yield from bad_files_in_dir(pool_dir, pool_attrs(dist_dir, pool_dir))
+        else:
+            attrs = pool_attrs(dist_dir, pool_dir)
+            for package_path in get_new_downloaded_pkg(base_dir):
+                if package_path.startswith(mirror_dir) and package_path in attrs:
+                    if not is_checksum_correct(package_path, attrs[package_path]):
+                        yield package_path
 
 
 def all_mirrors(sites_dir):
-    walker = os.walk(sites_dir)
-    _, sites, _ = next(walker)
-    for site in sites:
-        walker = os.walk(os.path.join(sites_dir, site))
-        sitepath, releases, _ = next(walker)
-        for release in releases:
-            yield os.path.join(sitepath, release)
+    for site in next(os.walk(sites_dir))[1]:
+        site_dir = os.path.join(sites_dir, site)
+        is_flat_repo = True
+        # Debian Repository Format - looking for dists directory
+        for dists_dir in glob.iglob(site_dir+'/**/dists/', recursive=True):
+            is_flat_repo = False
+            if os.path.isdir(dists_dir):
+                yield os.path.dirname(os.path.normpath(dists_dir)), False
+        # Flat Repository Format, see https://wiki.debian.org/DebianRepository/Format#Flat_Repository_Format
+        if is_flat_repo:
+            for flat_dir in glob.iglob(site_dir+'/**/Release', recursive=True):
+                if os.path.isfile(flat_dir):
+                    yield os.path.dirname(os.path.normpath(flat_dir)), True
 
 
 def find_base_path_in_config():
@@ -196,13 +283,14 @@ def get_sites_dir(base_dir):
 @click.command("Checking for corrupted files in apt-mirror files")
 @click.option("-b", "--base-dir", type=click.Path(exists=True, file_okay=False, readable=True, resolve_path=True),
               help="apt-mirror base_path")
-@click.option("--delete/--no-delete", default=False, help="delete corrupted files")
-def cli(base_dir, delete):
+@click.option("--delete/--no-delete", is_flag=True, default=False, help="delete corrupted files")
+@click.option("--all-package-check", is_flag=True, default=False, help="check all the .deb packages (not just newely synced)")
+def cli(base_dir, delete, all_package_check):
     sites_dir = get_sites_dir(base_dir)
 
     has_bad = False
-    for mirror in all_mirrors(sites_dir):
-        for bad_file in bad_files_in_mirror(mirror):
+    for mirror, is_flat_repo in all_mirrors(sites_dir):
+        for bad_file in bad_files_in_mirror(base_dir, mirror, is_flat_repo, all_package_check):
             has_bad = True
 
             if delete:
